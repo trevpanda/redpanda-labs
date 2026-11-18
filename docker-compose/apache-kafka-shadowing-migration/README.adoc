@@ -57,9 +57,9 @@ flowchart LR
     karapace == "<b>Schema Registry REST API</b><br/>subjects, versions, schema IDs,<br/>compatibility" ==> rp
 ....
 
-The shadow link runs on `redpanda-shadow` and pulls from both source services. Nothing is installed on the Kafka side. Karapace stores its schemas in a `_schemas` topic on `kafka-source`, but the link doesn't copy that topic; it reads schemas through Karapace's REST API instead.
+The shadow link runs on `redpanda-shadow` and pulls from both source services. The only change needed on the Apache Kafka side is an account with read access for the shadow link. Karapace stores its schemas in a `_schemas` topic on `kafka-source`, but the link doesn't copy that topic; it reads schemas through Karapace's REST API instead.
 
-The source is locked down the way production Kafka clusters usually are: client listeners require TLS and SASL/SCRAM-SHA-256. The lab generates the certificates and SCRAM user on first startup. The demo credentials live in `secrets/scram-credentials.env`.
+The source cluster is locked down the way production Kafka clusters usually are: client listeners require TLS and SASL/SCRAM-SHA-256. The lab generates the certificates and SCRAM user on first startup. The demo credentials live in `secrets/scram-credentials.env`.
 
 [cols="1,1,2"]
 |===
