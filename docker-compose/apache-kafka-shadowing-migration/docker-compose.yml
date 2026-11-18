@@ -1,0 +1,328 @@
+# Apache Kafka -> Redpanda migration via Shadowing
+# ================================================
+#
+# Demonstrates migrating an open source Apache Kafka deployment to Redpanda
+# with a single shadow link that carries everything a cutover needs:
+#
+#   - topic data            (topic_metadata_sync_options, offsets preserved)
+#   - consumer group offsets (consumer_offset_sync_options)
+#   - ACLs                  (security_sync_options)
+#   - schemas               (schema_registry_sync_options ->
+#                            shadow_schema_registry_api, polling Karapace)
+#
+# Apache Kafka doesn't ship a Schema Registry. This lab uses Karapace
+# (https://github.com/Aiven-Open/karapace), the Apache-2.0 registry that
+# implements the Confluent Schema Registry REST API, because that's the
+# API that `shadow_schema_registry_api` polls.
+#
+# `shadow_schema_registry_api` requires Redpanda v26.2 or later.
+#
+# ARCHITECTURE:
+#   kafka-source (Apache Kafka, KRaft, SASL_SSL/SCRAM-SHA-256)
+#     + karapace (Schema Registry, stores schemas in kafka-source's _schemas)
+#          -> [shadow link: Kafka API + SR REST API] -> redpanda-shadow
+#
+# ENVIRONMENT VARIABLES:
+#   APACHE_KAFKA_VERSION     - apache/kafka image tag (default: 4.1.0)
+#   KARAPACE_VERSION         - Karapace image tag (default: 5.0.3)
+#   REDPANDA_VERSION         - Redpanda image tag (default: v26.2.1)
+#   REDPANDA_CONSOLE_VERSION - Redpanda Console image tag (default: v3.10.0)
+#
+#   (Not KAFKA_VERSION: the apache/kafka image reserves that name.)
+#
+# PORTS:
+#   9092  - Apache Kafka (source, SASL_SSL/SCRAM-SHA-256 from the host)
+#   8081  - Karapace Schema Registry REST API (source)
+#   8080  - Redpanda Console (browse the shadow cluster)
+#   28081 - Redpanda shadow cluster Schema Registry REST API (destination)
+#   29092 - Redpanda shadow cluster Kafka API
+#   29644 - Redpanda shadow cluster Admin API
+#
+# TLS + SCRAM on kafka-source:
+#   kafka-source's client listeners require TLS and SASL/SCRAM-SHA-256, the
+#   way most production Kafka clusters are locked down. Two one-shot
+#   services set this up:
+#     - cert-init generates a demo CA + broker cert into ./certs.
+#     - kafka-init provisions the SCRAM user once kafka-source is healthy.
+#   The username/password live in ONE place -- ./secrets/scram-credentials.env
+#   -- and every service that needs them loads that file. The one exception
+#   is KAFKA_SUPER_USERS below, which names the user literally: keep the two
+#   in sync if you change it.
+#   kafka-source also keeps a loopback-only plaintext listener
+#   (127.0.0.1:9095, BROKER) for inter-broker traffic, the healthcheck, and
+#   admin scripts run via `docker exec`. Other containers can't reach it.
+#
+# LISTENER NAMES:
+#   Listener names deliberately contain neither "SSL://" nor "SASL_". The
+#   apache/kafka image's startup script pattern-matches those strings in
+#   KAFKA_ADVERTISED_LISTENERS and, if found, insists on its own keystore
+#   file/credential-file conventions. With neutral names (INTERNAL,
+#   EXTERNAL, BROKER), the SSL settings below pass straight through as
+#   ordinary broker properties.
+
+services:
+  # ============================================
+  # Generates a demo CA + broker cert into ./certs. Idempotent.
+  # ============================================
+  cert-init:
+    image: alpine:3.20
+    container_name: cert-init
+    entrypoint: ["/bin/sh", "/scripts/generate-certs.sh"]
+    volumes:
+      - ./certs:/certs
+      - ./scripts:/scripts:ro
+
+  # ============================================
+  # SOURCE: Apache Kafka (KRaft mode, single node)
+  # ============================================
+  kafka-source:
+    image: apache/kafka:${APACHE_KAFKA_VERSION:-4.1.0}
+    hostname: kafka-source
+    container_name: kafka-source
+    depends_on:
+      cert-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,BROKER:PLAINTEXT,INTERNAL:SASL_SSL,EXTERNAL:SASL_SSL"
+      # INTERNAL: other containers (karapace, redpanda-shadow, python-client)
+      # EXTERNAL: your host, via localhost:9092
+      # BROKER:   loopback-only plaintext, for inter-broker + admin scripts
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,CONTROLLER://kafka-source:29093,BROKER://127.0.0.1:9095,EXTERNAL://0.0.0.0:9092"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka-source:29092,BROKER://127.0.0.1:9095,EXTERNAL://localhost:9092"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka-source:29093"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "BROKER"
+      KAFKA_SASL_ENABLED_MECHANISMS: "SCRAM-SHA-256"
+      # SCRAM credentials themselves live in the KRaft metadata log
+      # (provisioned by kafka-init). The JAAS file only enables the
+      # ScramLoginModule; its global KafkaServer section applies to every
+      # SASL listener. KAFKA_OPTS is passed to the JVM, not translated
+      # into a broker property.
+      KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/secrets/broker_jaas.conf"
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/broker-keystore.p12
+      KAFKA_SSL_KEYSTORE_TYPE: PKCS12
+      # Demo-only password, matches scripts/generate-certs.sh.
+      KAFKA_SSL_KEYSTORE_PASSWORD: broker-keystore-demo-password
+      KAFKA_SSL_KEY_PASSWORD: broker-keystore-demo-password
+      KAFKA_SSL_CLIENT_AUTH: none
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: "/tmp/kraft-combined-logs"
+      # Topics are created explicitly by scripts/create-topics.sh.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Any fixed base64 UUID works for a single-node lab cluster.
+      CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
+      # ACLs: StandardAuthorizer in default-allow mode, so ACLs created by
+      # scripts/create-acls.sh are real and replicable without locking the
+      # lab out. Super users:
+      #   ANONYMOUS   - the plaintext BROKER/CONTROLLER listeners (admin
+      #                 scripts, KRaft controller traffic)
+      #   shadow-link - the SCRAM user that karapace, python-client, and
+      #                 the shadow link authenticate as. Without this, the
+      #                 topic ACLs created later would cut the shadow link
+      #                 off from those topics (allow.everyone.if.no.acl.found
+      #                 only applies to resources that have no ACLs at all).
+      KAFKA_AUTHORIZER_CLASS_NAME: "org.apache.kafka.metadata.authorizer.StandardAuthorizer"
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "true"
+      KAFKA_SUPER_USERS: "User:ANONYMOUS;User:shadow-link"
+    ports:
+      - "9092:9092"
+    networks:
+      - kafka-migration-network
+    volumes:
+      - ./certs:/etc/kafka/secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9095 > /dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+
+  # ============================================
+  # One-shot: provisions the SCRAM-SHA-256 user on kafka-source. Shares
+  # kafka-source's network namespace to reach the loopback BROKER listener.
+  # ============================================
+  kafka-init:
+    image: apache/kafka:${APACHE_KAFKA_VERSION:-4.1.0}
+    container_name: kafka-init
+    depends_on:
+      kafka-source:
+        condition: service_healthy
+    network_mode: "service:kafka-source"
+    env_file:
+      - ./secrets/scram-credentials.env
+    entrypoint: ["/bin/bash", "/scripts/provision-scram-user.sh"]
+    volumes:
+      - ./scripts:/scripts:ro
+
+  # ============================================
+  # SOURCE: Karapace Schema Registry
+  # Confluent-compatible REST API; stores schemas in kafka-source's
+  # _schemas topic over SASL_SSL, like a production deployment would.
+  # ============================================
+  karapace:
+    image: ghcr.io/aiven-open/karapace:${KARAPACE_VERSION:-5.0.3}
+    hostname: karapace
+    container_name: karapace
+    depends_on:
+      kafka-source:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ./secrets/scram-credentials.env
+    environment:
+      KARAPACE_KARAPACE_REGISTRY: "true"
+      KARAPACE_KARAPACE_REST: "false"
+      KARAPACE_HOST: 0.0.0.0
+      KARAPACE_PORT: 8081
+      KARAPACE_ADVERTISED_HOSTNAME: karapace
+      KARAPACE_BOOTSTRAP_URI: kafka-source:29092
+      KARAPACE_SECURITY_PROTOCOL: SASL_SSL
+      KARAPACE_SASL_MECHANISM: SCRAM-SHA-256
+      KARAPACE_SSL_CAFILE: /certs/ca.crt
+      KARAPACE_CLIENT_ID: karapace
+      KARAPACE_GROUP_ID: karapace
+      KARAPACE_MASTER_ELIGIBILITY: "true"
+      KARAPACE_TOPIC_NAME: _schemas
+      KARAPACE_REPLICATION_FACTOR: 1
+      KARAPACE_COMPATIBILITY: BACKWARD
+      KARAPACE_LOG_LEVEL: WARNING
+    # scripts/run-karapace.sh maps SCRAM_USERNAME/SCRAM_PASSWORD from the
+    # secrets file onto Karapace's sasl_plain_username/sasl_plain_password
+    # (Karapace uses those keys for SCRAM too), then starts the registry.
+    entrypoint: ["/bin/sh", "/scripts/run-karapace.sh"]
+    ports:
+      - "8081:8081"
+    networks:
+      - kafka-migration-network
+    volumes:
+      - ./certs:/certs:ro
+      - ./scripts:/scripts:ro
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/subjects', timeout=3)\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  # ============================================
+  # One-shot: renders config/shadow-link.yaml from shadow-link.yaml.tpl,
+  # filling in the SCRAM credentials from secrets/scram-credentials.env.
+  # ============================================
+  shadow-link-config-init:
+    image: alpine:3.20
+    container_name: shadow-link-config-init
+    entrypoint: ["/bin/sh", "/scripts/render-shadow-link-config.sh"]
+    env_file:
+      - ./secrets/scram-credentials.env
+    volumes:
+      - ./config:/config
+      - ./scripts:/scripts:ro
+
+  # ============================================
+  # DESTINATION: Redpanda shadow cluster
+  # ============================================
+  redpanda-shadow:
+    # shadow_schema_registry_api requires Redpanda v26.2 or later.
+    image: docker.redpanda.com/redpandadata/redpanda:${REDPANDA_VERSION:-v26.2.1}
+    hostname: redpanda-shadow
+    container_name: redpanda-shadow
+    command:
+      - redpanda
+      - start
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:29092
+      - --advertise-kafka-addr internal://redpanda-shadow:9092,external://localhost:29092
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:28081
+      - --rpc-addr redpanda-shadow:33145
+      - --advertise-rpc-addr redpanda-shadow:33145
+      - --mode dev-container
+      - --smp 1
+      - --set redpanda.enable_shadow_linking=true
+    ports:
+      - "29092:29092"
+      - "28081:28081"
+      - "29644:9644"
+    volumes:
+      - ./config:/config
+      - ./certs:/certs:ro
+    networks:
+      - kafka-migration-network
+    depends_on:
+      karapace:
+        condition: service_healthy
+      shadow-link-config-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ============================================
+  # Redpanda Console, pointed at the shadow cluster only.
+  # ============================================
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:${REDPANDA_CONSOLE_VERSION:-v3.10.0}
+    hostname: redpanda-console
+    container_name: redpanda-console
+    entrypoint: /bin/sh
+    command: -c "echo \"$$CONSOLE_CONFIG_FILE\" > /tmp/config.yml; /app/console"
+    environment:
+      CONFIG_FILEPATH: /tmp/config.yml
+      CONSOLE_CONFIG_FILE: |
+        kafka:
+          brokers: ["redpanda-shadow:9092"]
+        schemaRegistry:
+          enabled: true
+          urls: ["http://redpanda-shadow:8081"]
+        redpanda:
+          adminApi:
+            enabled: true
+            urls: ["http://redpanda-shadow:9644"]
+        kafkaConnect:
+          enabled: false
+    ports:
+      - "8080:8080"
+    networks:
+      - kafka-migration-network
+    depends_on:
+      redpanda-shadow:
+        condition: service_healthy
+
+  # ============================================
+  # Python client: produces/consumes Avro records (Confluent wire format)
+  # and runs the schema comparison. Works against either cluster -- see
+  # BOOTSTRAP_SERVERS / SR_URL in scripts/*.py.
+  # ============================================
+  python-client:
+    image: python:3.11-slim
+    container_name: python-client
+    command: ["/bin/bash", "-c", "pip install --quiet confluent-kafka fastavro requests && touch /tmp/ready && tail -f /dev/null"]
+    env_file:
+      - ./secrets/scram-credentials.env
+    volumes:
+      - ./scripts:/scripts
+      - ./certs:/certs:ro
+    networks:
+      - kafka-migration-network
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      # Without this, `docker compose up --wait` returns while pip is still
+      # installing and the first produce step fails with ModuleNotFoundError.
+      test: ["CMD-SHELL", "test -f /tmp/ready && python -c 'import fastavro, confluent_kafka, requests'"]
+      interval: 5s
+      timeout: 10s
+      retries: 36
+      start_period: 10s
+
+networks:
+  kafka-migration-network:
+    driver: bridge
