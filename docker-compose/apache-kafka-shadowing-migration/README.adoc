@@ -6,7 +6,7 @@
 :page-topic-type: lab
 :personas: platform_operator, streaming_developer
 // Learning objectives
-:learning-objective-1: Configure a shadow link from a secured (SASL_SSL/SCRAM) Apache Kafka cluster to Redpanda
+:learning-objective-1: Configure a shadow link on Redpanda to replicate data from an Apache Kafka cluster
 :learning-objective-2: Replicate topic data with offsets preserved, plus consumer group offsets and ACLs
 :learning-objective-3: Replicate schemas, schema IDs, references, and compatibility settings from a Karapace Schema Registry
 :learning-objective-4: Verify the migration end to end by decoding replicated records with replicated schemas
@@ -41,17 +41,23 @@ In this lab, you will:
 
 == Architecture
 
-[,text]
-----
-                 Kafka API (SASL_SSL, SCRAM-SHA-256)
- kafka-source  ─────────────────────────────────────►  redpanda-shadow
- (Apache Kafka)        topics, offsets, ACLs           (Kafka API +
-      ▲                                                 Schema Registry)
-      │ _schemas                                              ▲
-      │                Schema Registry REST API               │
- karapace      ───────────────────────────────────────────────┘
- (Schema Registry)     subjects, versions, IDs, compatibility
-----
+[mermaid]
+....
+flowchart LR
+    subgraph src["Source: Apache Kafka"]
+        kafka["<b>kafka-source</b><br/>Apache Kafka (KRaft)"]
+        karapace["<b>karapace</b><br/>Schema Registry"]
+    end
+
+    subgraph dst["Destination: Redpanda"]
+        rp["<b>redpanda-shadow</b><br/>Kafka API + Schema Registry"]
+    end
+
+    kafka == "<b>Kafka API</b> (SASL_SSL, SCRAM)<br/>topics, consumer offsets, ACLs" ==> rp
+    karapace == "<b>Schema Registry REST API</b><br/>subjects, versions, schema IDs,<br/>compatibility" ==> rp
+....
+
+The shadow link runs on `redpanda-shadow` and pulls from both source services. Nothing is installed on the Kafka side. Karapace stores its schemas in a `_schemas` topic on `kafka-source`, but the link doesn't copy that topic; it reads schemas through Karapace's REST API instead.
 
 The source is locked down the way production Kafka clusters usually are: client listeners require TLS and SASL/SCRAM-SHA-256. The lab generates the certificates and SCRAM user on first startup. The demo credentials live in `secrets/scram-credentials.env`.
 
