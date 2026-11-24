@@ -1,35 +1,35 @@
-= Migrate from Apache Kafka to Redpanda with Shadowing
+= Migrate from Apache Kafka to Redpanda Cloud with Shadowing
 :env-docker: true
 :page-categories: Migration, Disaster Recovery, Integration
-:description: Use one Redpanda shadow link to migrate topic data, consumer group offsets, ACLs, and Karapace Schema Registry schemas from an open source Apache Kafka cluster, then cut applications over to Redpanda.
+:description: Use Redpanda Console to manage an open source Apache Kafka cluster and its Karapace Schema Registry, then migrate topics, consumer group offsets, ACLs, and schemas to Redpanda Cloud with one shadow link and cut a live application over.
 :page-layout: lab
 :page-topic-type: lab
 :personas: platform_operator, streaming_developer
 // Learning objectives
-:learning-objective-1: Configure a shadow link on Redpanda to replicate data from an Apache Kafka cluster
-:learning-objective-2: Replicate topic data with offsets preserved, plus consumer group offsets and ACLs
-:learning-objective-3: Replicate schemas, schema IDs, references, and compatibility settings from a Karapace Schema Registry
-:learning-objective-4: Verify the migration end to end by decoding replicated records with replicated schemas
-:learning-objective-5: Cut over producers and consumers to Redpanda, with consumers resuming from their committed offsets
-
-// (test start {"id":"apache-kafka-shadowing-migration", "description": "Apache Kafka + Karapace migration via Shadowing"})
-// (step {"action":"runShell", "command": "docker compose down -v 2>/dev/null || true", "workingDirectory": "../docker-compose/apache-kafka-shadowing-migration"})
+:learning-objective-1: Manage an Apache Kafka cluster and its Karapace Schema Registry with Redpanda Console
+:learning-objective-2: Configure a shadow link on Redpanda Cloud to replicate data from an Apache Kafka cluster
+:learning-objective-3: Replicate topic data with offsets preserved, plus consumer group offsets, ACLs, and schemas
+:learning-objective-4: Verify the migration in Redpanda Cloud while the source keeps serving live traffic
+:learning-objective-5: Fail over to Redpanda Cloud and cut over a producer and consumer group without reprocessing or losing records
 
 [IMPORTANT]
 ====
-Schema replication in this lab uses `shadow_schema_registry_api`, a Redpanda Shadowing feature that ships in v26.2.
+This lab needs a Redpanda Cloud BYOC or Dedicated cluster running Redpanda v26.2 or later. Shadowing requires one of those cluster types, and schema replication (`shadow_schema_registry_api`) requires v26.2.
 ====
 
-This lab migrates a running, open source https://kafka.apache.org/[Apache Kafka^] deployment to Redpanda using https://docs.redpanda.com/current/manage/disaster-recovery/shadowing/overview/[Redpanda Shadowing^]. You won't need MirrorMaker 2, Kafka Connect, or any other separate migration tooling.
+This lab migrates a running, open source https://kafka.apache.org/[Apache Kafka^] deployment to Redpanda Cloud using https://docs.redpanda.com/redpanda-cloud/manage/disaster-recovery/shadowing/[Shadowing^]. You won't need MirrorMaker 2, Kafka Connect, or any other migration tooling, and you'll do the work in two UIs:
 
-A single shadow link, created on the Redpanda side, replicates everything an application needs to move:
+* *Redpanda Console*, running next to the source, to manage Apache Kafka and its Schema Registry: topics, schemas, ACLs, messages, and consumer groups. Console works with any Kafka API-compatible cluster, not only Redpanda.
+* *The Redpanda Cloud UI*, to create the shadow link, watch it replicate, and fail over.
+
+A single shadow link replicates everything an application needs to move:
 
 * *Topic data*, with partition layout and offsets preserved
 * *Consumer group offsets*, so consumers resume where they stopped
 * *ACLs*
 * *Schemas*, including schema IDs, references, and compatibility settings
 
-Apache Kafka doesn't include a Schema Registry. Many open source deployments run https://github.com/Aiven-Open/karapace[Karapace^], an Apache 2.0 registry that implements the Confluent Schema Registry REST API, so this lab uses Karapace as the source registry. Shadowing's API mode (`shadow_schema_registry_api`) polls that REST API and imports what it finds into Redpanda's built-in Schema Registry. If your Kafka deployment has no Schema Registry, you can skip the schema steps and remove `schema_registry_sync_options` from the shadow link configuration.
+Apache Kafka doesn't include a Schema Registry. Many open source deployments run https://github.com/Aiven-Open/karapace[Karapace^], an Apache 2.0 registry that implements the Confluent Schema Registry REST API, so this lab uses Karapace as the source registry. Shadowing's API mode polls that REST API and imports what it finds into the Redpanda Cloud cluster's Schema Registry.
 
 In this lab, you will:
 
@@ -44,39 +44,62 @@ In this lab, you will:
 [mermaid]
 ....
 flowchart LR
-    subgraph src["Source: Apache Kafka"]
+    subgraph local["Your machine (Docker)"]
+        console["<b>Redpanda Console</b><br/>manages the source"]
+        apps["<b>orders-producer</b><br/><b>orders-app</b>"]
         kafka["<b>kafka-source</b><br/>Apache Kafka (KRaft)"]
         karapace["<b>karapace</b><br/>Schema Registry"]
+        proxy["<b>registry-proxy</b><br/>Envoy, basic auth"]
+        bore["<b>bore</b><br/>TCP tunnels"]
     end
 
-    subgraph dst["Destination: Redpanda"]
-        rp["<b>redpanda-shadow</b><br/>Kafka API + Schema Registry"]
+    subgraph cloud["Redpanda Cloud"]
+        rp["<b>Shadow cluster</b><br/>BYOC or Dedicated, v26.2+"]
     end
 
-    kafka == "<b>Kafka API</b> (SASL_SSL, SCRAM)<br/>topics, consumer offsets, ACLs" ==> rp
-    karapace == "<b>Schema Registry REST API</b><br/>subjects, versions, schema IDs,<br/>compatibility" ==> rp
+    console --> kafka
+    console --> karapace
+    apps -- "before cutover" --> kafka
+    kafka --> bore
+    karapace --> proxy --> bore
+    bore == "<b>Shadow link</b> via bore.pub, pulled by Cloud:<br/>topics, offsets, ACLs, schemas" ==> rp
+    apps -. "after cutover" .-> rp
 ....
 
-The shadow link runs on `redpanda-shadow` and pulls from both source services. The only change needed on the Apache Kafka side is an account with read access for the shadow link. Karapace stores its schemas in a `_schemas` topic on `kafka-source`, but the link doesn't copy that topic; it reads schemas through Karapace's REST API instead.
+Shadowing pulls: the shadow link runs on the Redpanda Cloud cluster and opens connections to the source. A real source cluster would have a network path from Redpanda Cloud, such as a public listener restricted to the cluster's IP addresses, or private networking. This lab's source runs on your laptop, so it uses https://github.com/ekzhang/bore[bore^], an open source TCP tunnel with a free public server at `bore.pub` that needs no account. bore gives the source two public addresses:
 
-The source cluster is locked down the way production Kafka clusters usually are: client listeners require TLS and SASL/SCRAM-SHA-256. The lab generates the certificates and SCRAM user on first startup. The demo credentials live in `secrets/scram-credentials.env`.
+* `bore.pub:<port>` for Kafka's `PUBLIC` listener. TLS passes through the tunnel untouched, so Redpanda Cloud verifies the broker's certificate and authenticates with SASL/SCRAM-SHA-256 directly against Kafka.
+* `bore.pub:<port>` for the Schema Registry. Karapace has no authentication in this lab, so an https://www.envoyproxy.io/[Envoy^] proxy (`registry-proxy`) in front of it requires HTTP basic auth. This endpoint is plain HTTP: bore doesn't add encryption.
+
+You choose both ports before you start, so the addresses stay the same across restarts.
+
+The only change needed on the Apache Kafka side is an account with read access for the shadow link. Karapace stores its schemas in a `_schemas` topic on `kafka-source`, but the link doesn't copy that topic; it reads schemas through Karapace's REST API instead.
 
 [cols="1,1,2"]
 |===
-| Service | Host port | Role
+| Service | Local port | Role
 
-| `kafka-source` | 9092 | Source Apache Kafka broker (KRaft)
+| `kafka-source` | none | Source Apache Kafka broker (KRaft, TLS + SASL/SCRAM-SHA-256)
 | `karapace` | 8081 | Source Schema Registry
-| `redpanda-shadow` | 29092 (Kafka), 28081 (Schema Registry), 29644 (Admin) | Destination Redpanda cluster
-| `redpanda-console` | 8080 | Redpanda Console for the destination
-| `python-client` | n/a | Runs the producer, consumer, and schema comparison scripts
+| `console` | 8080 | Redpanda Console for the source cluster
+| `registry-proxy` | none | Envoy proxy adding HTTP basic auth in front of Karapace, for its public address
+| `bore-kafka`, `bore-registry` | none | Public addresses on `bore.pub` for `kafka-source` and `registry-proxy`
+| `orders-producer`, `orders-app` | none | Sample applications that you move from the source to Redpanda Cloud
 |===
 
 == Prerequisites
 
-You need https://docs.docker.com/compose/install/[Docker and Docker Compose^].
+* https://docs.docker.com/compose/install/[Docker and Docker Compose^] v2.24 or later.
+* A Redpanda Cloud BYOC or Dedicated cluster running v26.2 or later, and permission to create shadow links and secrets in its organization.
 
-== Start the environment
+[WARNING]
+====
+While the lab runs, the source Kafka broker and Schema Registry are reachable from the internet through `bore.pub`. Kafka requires TLS and SCRAM. The Schema Registry requires basic auth, but over plain HTTP, so its password and your schemas travel unencrypted. Use only demo data, change the demo passwords in `secrets/lab-credentials.env` before you start, and shut the lab down when you finish.
+
+`bore.pub` is a free, community-run server with no uptime guarantee. For anything beyond a demo, give the source a network path that Redpanda Cloud can reach directly, or run your own bore server.
+====
+
+== Start the source environment
 
 . Clone this repository:
 +
@@ -86,370 +109,295 @@ git clone https://github.com/redpanda-data/redpanda-labs.git
 cd redpanda-labs/docker-compose/apache-kafka-shadowing-migration
 ----
 
-. Start the containers:
+. Pick the two public ports on `bore.pub`:
++
+[,bash]
+----
+./scripts/pick-tunnel-ports.sh
+----
++
+The script creates `.env` and saves a random Kafka port and Schema Registry port in it. `bore.pub` is shared, so random ports make a collision with another user unlikely.
+
+. Change the demo passwords in `secrets/lab-credentials.env`.
+
+. Start the environment:
 +
 [,bash]
 ----
 docker compose up -d --wait
 ----
-// (step {"action":"runShell", "command": "docker compose up -d --wait", "workingDirectory": "../docker-compose/apache-kafka-shadowing-migration", "timeout": 300000})
 +
-On first startup, `cert-init` generates a demo CA and broker certificate into `./certs`, and `kafka-init` creates the SCRAM user on the Kafka broker.
+On startup, Kafka advertises its `bore.pub` address, using a broker certificate issued for `bore.pub`, and the two bore tunnels connect. `link-details-init` writes `config/link-details.txt`, a sheet of everything the Redpanda Cloud wizard asks for. You'll use it later.
 
-. Verify that the source Karapace Schema Registry is up:
+. Open Redpanda Console for the source cluster at http://localhost:8080[^].
 +
-[,bash]
-----
-curl -s http://localhost:8081/subjects
-----
-+
-An empty registry returns `[]`.
-// (step {"action":"runShell", "command": "curl -s http://localhost:8081/subjects", "output": "/\\[\\]/"})
+The *Overview* page shows `kafka-source`, a single Apache Kafka broker. *Schema Registry* is empty.
 
-. Verify that the Redpanda cluster is healthy:
-+
-[,bash]
-----
-docker exec redpanda-shadow rpk cluster health
-----
-// (step {"action":"runShell", "command": "docker exec redpanda-shadow rpk cluster health", "output": "/Healthy/"})
+== Set up the source cluster in Redpanda Console
 
-== Populate the source cluster
+Give the Kafka cluster the kind of state a real migration has to carry: topics, schemas, ACLs, and a consumer group with committed offsets.
 
-Before creating the shadow link, give the Kafka cluster the kind of state a real migration has to carry: topics with data, schemas, ACLs, and a consumer group with committed offsets.
+=== Create topics
 
-. Create three topics, each with three partitions:
+. In Console, go to *Topics* and click *Create topic*.
+. Create three topics, each with *3* partitions and replication factor *1*:
 +
-[,bash]
-----
-./scripts/create-topics.sh
-----
-// (step {"action":"runShell", "command": "./scripts/create-topics.sh", "workingDirectory": "../docker-compose/apache-kafka-shadowing-migration", "output": "/shipping/"})
+* `orders`
+* `customers`
+* `shipping`
 
-. Register sample schemas and a compatibility setting on Karapace:
-+
-[,bash]
-----
-./scripts/register-schemas.sh
-----
-+
-This registers `orders-value` and `customers-value`, sets `BACKWARD` compatibility on `orders-value`, then adds a second, compatible version of it.
-// (step {"action":"runShell", "command": "./scripts/register-schemas.sh", "workingDirectory": "../docker-compose/apache-kafka-shadowing-migration", "output": "/customers-value/"})
+The shadow link will create matching topics on Redpanda Cloud with the same partition counts.
 
-. Register more complex schemas:
-+
-[,bash]
-----
-./scripts/register-complex-schemas.sh
-----
-+
-This adds:
-+
-* `address-value` and `shipping-value` (Avro), where `shipping-value` references `address-value`
-* `FULL_TRANSITIVE` compatibility on `shipping-value`
-* `warehouse-events-value`, a JSON Schema subject
-* `inventory-events-value`, a Protobuf subject
-// (step {"action":"runShell", "command": "./scripts/register-complex-schemas.sh", "workingDirectory": "../docker-compose/apache-kafka-shadowing-migration", "output": "/inventory-events-value/"})
+=== Register schemas
 
-. Create ACLs for a few application principals, including a prefixed grant and a `DENY` rule:
-+
-[,bash]
-----
-./scripts/create-acls.sh
-----
-// (step {"action":"runShell", "command": "./scripts/create-acls.sh", "workingDirectory": "../docker-compose/apache-kafka-shadowing-migration", "output": "/orders-app/"})
+The schema files are in the `schemas/` directory. For each subject below, go to *Schema Registry*, click *Create new schema*, and fill in the form. Console registers each one in Karapace.
 
-. Produce Avro-encoded records to `orders`, `customers`, and `shipping`:
-+
-[,bash]
-----
-docker exec python-client python3 /scripts/produce_topic_data.py
-----
-+
-The producer looks up each schema's ID in Karapace and frames every record in the Confluent wire format: a `0x00` magic byte, a 4-byte schema ID, then the Avro body. That embedded schema ID is what has to keep meaning the same thing after the migration.
-// (step {"action":"runShell", "command": "docker exec python-client python3 /scripts/produce_topic_data.py", "output": "/delivered to shipping/"})
+[cols="2,1,2,2"]
+|===
+| Subject | Format | Schema | Notes
 
-. Consume the records as the `orders-app` consumer group:
+| `orders-value` | Avro | `schemas/orders-value.v1.avsc` |
+| `customers-value` | Avro | `schemas/customers-value.avsc` |
+| `address-value` | Avro | `schemas/address-value.avsc` | Referenced by `shipping-value`
+| `shipping-value` | Avro | `schemas/shipping-value.avsc` | Add a reference: name `com.redpanda.demo.Address`, subject `address-value`, version `1`
+| `warehouse-events-value` | JSON Schema | `schemas/warehouse-events-value.json` |
+| `inventory-events-value` | Protobuf | `schemas/inventory-events-value.proto` |
+|===
+
+Use the topic name strategy where Console offers one: `orders-value` is the value schema for the `orders` topic, and so on. The last two subjects have no topics in this lab. They're there to check that JSON Schema and Protobuf replicate too.
+
+Then evolve two subjects:
+
+. Open `orders-value`, edit its compatibility, and set it to *BACKWARD*.
+. Add a new version to `orders-value` using `schemas/orders-value.v2.avsc`. The new version adds a `currency` field with a default, so it's backward compatible.
+. Open `shipping-value` and set its compatibility to *FULL_TRANSITIVE*.
+
+Note the *schema ID* of each version. Karapace assigns the IDs, and every record produced with a schema carries its ID. After the migration, Redpanda Cloud must return the same schema for each ID.
+
+=== Create ACLs
+
+Go to *Security* > *ACLs* and create the following ACLs. The principals don't need to exist as users for their ACLs to be created.
+
+[cols="2,2,2,1"]
+|===
+| Principal | Resource | Operations | Permission
+
+| `User:orders-app` | Topic `orders` (literal) | Read, Describe | Allow
+| `User:orders-app` | Consumer group `orders-app` (literal) | Read | Allow
+| `User:customers-app` | Topic `customers` (literal) | Write, Describe | Allow
+| `User:ops` | Topics starting with `ship` (prefixed) | Describe | Allow
+| `User:orders-app` | Topic `shipping` (literal) | Delete | Deny
+|===
+
+The mix of literal and prefixed patterns, and of Allow and Deny, lets you check that every ACL variant replicates.
+
+NOTE: The sample apps authenticate as the lab's `shadow-link` user, which `kafka-source` treats as a super user, so these ACLs don't block them.
+
+=== Start the applications
+
+. Start the sample producer and consumer:
 +
 [,bash]
 ----
-docker exec python-client python3 /scripts/consume_topic_data.py
+docker compose --profile apps up -d
 ----
 +
-The consumer commits its offsets as it goes, so `orders-app` now has committed offsets on every partition it read.
-// (step {"action":"runShell", "command": "docker exec python-client python3 /scripts/consume_topic_data.py", "output": "/consumed 6 record/"})
+`orders-producer` writes an `orders` record every second, plus occasional `customers` and `shipping` records, each framed with the schema ID it looked up in Karapace. `orders-app` consumes all three topics as the `orders-app` consumer group and commits after each record.
 
-== Create the shadow link
+. In Console, go to *Topics* > *orders* > *Messages*. Console decodes each record's Avro payload by looking up its schema ID in Karapace.
 
-The shadow link is configured on, and pulls from, the Redpanda side. The source cluster needs no changes beyond a user the link can authenticate as. Look through `config/shadow-link.yaml.tpl` to see the four sync sections:
+. Go to *Consumer Groups* > *orders-app*. The group is stable, with committed offsets on all nine partitions and lag close to zero.
 
-* `topic_metadata_sync_options`: which topics to shadow (`orders`, `customers`, `shipping`), starting from the earliest offset
-* `consumer_offset_sync_options`: which consumer groups' offsets to replicate (`orders-app`)
-* `security_sync_options`: which ACLs to replicate (all of them)
-* `schema_registry_sync_options.shadow_schema_registry_api`: the Karapace URL to poll, and which subjects to import (all of them)
+Leave both applications running. A real migration doesn't stop the source while data replicates, and neither will you.
 
-. Create the link:
+== Create the shadow link in Redpanda Cloud
+
+. Print the shadow link settings:
 +
 [,bash]
 ----
-docker exec redpanda-shadow rpk shadow create \
-  --config-file /config/shadow-link.yaml \
-  --no-confirm \
-  -X admin.hosts=redpanda-shadow:9644
+cat config/link-details.txt
 ----
-// (step {"action":"runShell", "command": "docker exec redpanda-shadow rpk shadow create --config-file /config/shadow-link.yaml --no-confirm -X admin.hosts=redpanda-shadow:9644", "output": "/Successfully created/"})
++
+The file lists the Kafka bootstrap address, the Schema Registry URL, the credentials, and the CA certificate to trust.
 
-. Confirm the link's configuration:
+. In Redpanda Cloud, create a secret for each password in the file. Secret IDs must start with an uppercase letter and contain only uppercase letters, numbers, and underscores:
++
+* `KAFKA_SOURCE_PASSWORD`: the `SCRAM_PASSWORD` from `secrets/lab-credentials.env`
+* `KARAPACE_PASSWORD`: the `SR_BASIC_PASSWORD` from `secrets/lab-credentials.env`
+
+. In the Redpanda Cloud UI, go to *Shadow Link* and click *Create shadow link*.
+
+. On the *Connection* step:
++
+* *Name*: `kafka-migration`
+* *Source*: *Bootstrap URL*, set to the bootstrap address from `link-details.txt`
+* *TLS*: leave *Enable TLS* on, expand *Use a custom CA certificate*, and paste the certificate from `link-details.txt`
+* *Authentication*: *SCRAM*, mechanism *SCRAM-SHA-256*, username `shadow-link`, password secret `KAFKA_SOURCE_PASSWORD`
+
+. On the *Shadow* step, select your Redpanda Cloud cluster.
+
+. On the *Configuration* step:
++
+* *Topics*: include `orders`, `customers`, and `shipping` as literal names, starting from the earliest offset
+* *Consumer groups*: include `orders-app` as a literal name
+* *ACLs*: include the principals `User:orders-app`, `User:customers-app`, and `User:ops`
+* *Schema Registry*: shadow the source Schema Registry over its API, using the Schema Registry URL from `link-details.txt` (`http://`, with TLS off) and basic authentication: username `shadow-sr` and the `KARAPACE_PASSWORD` secret. Replicate all subjects in the default context.
+
+. Click *Create shadow link*.
+
+[NOTE]
+====
+If your version of the wizard doesn't offer one of these settings, for example Schema Registry options for a Bootstrap URL source, create the link with `rpk` instead. `config/shadow-link.yaml` contains the same settings, already filled in for your bore ports. Generate a Cloud template with `rpk shadow config generate --for-cloud`, copy the sync sections from `config/shadow-link.yaml` into it, and run `rpk shadow create --config-file <file>`. Cloud configurations refer to passwords by secret ID and take the CA certificate inline; the generated template shows the fields your `rpk` version expects.
+====
+
+== Verify the migration in Redpanda Cloud
+
+Keep the source Console (http://localhost:8080[^]) open next to the Redpanda Cloud UI, and compare as you go.
+
+. *Shadow link status.* Open *Shadow Link* > *kafka-migration*. The three topics reach the active state, and their lag stays close to zero while `orders-producer` keeps writing to Kafka.
+
+. *Topics and messages.* In your Cloud cluster, open *Topics*. `orders`, `customers`, and `shipping` exist as shadow topics with 3 partitions each. Open *orders* > *Messages*: the records decode, at the same partitions and offsets as in the source Console.
++
+Decoding works because the schema ID embedded in each record was assigned by Karapace, and Shadowing imported every schema under its original ID.
+
+. *Schemas.* Open *Schema Registry*. All six subjects are there. For each version, the schema ID matches what you noted in the source Console. `shipping-value` references `address-value`, and the subject compatibility settings (`BACKWARD` and `FULL_TRANSITIVE`) carried over.
+
+. *Consumer group offsets.* Open *Consumer Groups* > *orders-app*. The committed offsets track the source group's, a sync interval behind.
+
+. *ACLs.* Open *Security* > *ACLs*. The five ACLs you created in Console are there, with the same principals, resources, pattern types, and permissions.
+
+. *Read-only protection.* Try to produce a record to `orders` in the Cloud UI. The shadow cluster rejects it. Shadow topics, and the Schema Registry the link writes to, stay read-only until you fail over, so the source and destination can't diverge.
+
+== Cut over to Redpanda Cloud
+
+To cut over, stop writes to the source, let consumers and replication catch up, fail over, then point the applications at Redpanda Cloud.
+
+. Stop the producer:
 +
 [,bash]
 ----
-docker exec redpanda-shadow rpk shadow describe kafka-migration -X admin.hosts=redpanda-shadow:9644
+docker compose stop orders-producer
 ----
-// (step {"action":"runShell", "command": "docker exec redpanda-shadow rpk shadow describe kafka-migration -X admin.hosts=redpanda-shadow:9644", "output": "/kafka-migration/"})
 
-. Check replication progress:
+. In the source Console, watch *Consumer Groups* > *orders-app* until its lag reaches zero. Then stop the consumer:
 +
 [,bash]
 ----
-docker exec redpanda-shadow rpk shadow status kafka-migration -X admin.hosts=redpanda-shadow:9644
+docker compose stop orders-app
 ----
 +
-The output has a section per sync task. Shadow topics should reach the `ACTIVE` state, and the Schema Registry counts on the destination should climb toward the source counts. Give it a sync cycle or two (`interval` and `tail_interval` are 10 seconds in this lab).
-// (step {"action":"runShell", "command": "docker exec redpanda-shadow rpk shadow status kafka-migration -X admin.hosts=redpanda-shadow:9644", "output": "/kafka-migration/"})
-// (step {"action":"wait", "duration": 30000})
+The consumer leaves the group cleanly, so its last committed offsets are final.
 
-== Verify the migration
+. In the Cloud UI, check *Shadow Link* > *kafka-migration*: topic lag is zero. Then check that *Consumer Groups* > *orders-app* shows the same committed offsets as the source Console. Offsets sync every 10 seconds.
 
-=== Schemas
-
-. Compare the two registries subject by subject:
+. Fail over. On the *kafka-migration* shadow link page, click *Failover All Topics* and confirm.
 +
-[,bash]
-----
-docker exec python-client python3 /scripts/verify_replication.py
-----
-+
-For every subject, the script compares version numbers, *schema IDs*, schema types, references, and subject-level compatibility. Every line should read `MATCH`, ending with `All 6 subjects match, including schema IDs.` If a subject is still `MISSING`, wait a few seconds and rerun.
-// (step {"action":"runShell", "command": "docker exec python-client python3 /scripts/verify_replication.py", "output": "/All 6 subjects match/"})
+Each shadow topic becomes a regular, writable topic, and replication from the source stops for it. *Failover can't be reversed.* In production, make sure no client is still writing to the source when you fail over.
 
-. Confirm that the destination registry rejects writes while schema replication is active:
+. Create a Redpanda Cloud user for the applications. In your Cloud cluster, go to *Security*, create a user named `migration-app` with mechanism *SCRAM-SHA-256*, and give it ACLs that allow all operations on topics `orders`, `customers`, and `shipping`, and on consumer group `orders-app`.
+
+. Fill in `cloud.env` with your cluster's connection details:
 +
 [,bash]
 ----
-curl -s -o /dev/null -w "%{http_code}\n" -X POST http://localhost:28081/subjects/blocked-test/versions \
-  -H "Content-Type: application/vnd.schemaregistry.v1+json" \
-  -d '{"schema": "{\"type\":\"string\"}"}'
+cp cloud.env.example cloud.env
 ----
 +
-Expect a `4xx` response. This prevents the source and destination from diverging during the migration.
+Set `CLOUD_BOOTSTRAP_SERVERS` and `CLOUD_SR_URL` from your cluster's *Overview* page, and `CLOUD_USERNAME` and `CLOUD_PASSWORD` to the `migration-app` credentials.
 
-. Open Redpanda Console at http://localhost:8080[^] and go to *Schema Registry*. You can see all six subjects, including `shipping-value` with its reference to `address-value`.
-
-=== Topic data
-
-. Read the replicated records from Redpanda, resolving their schema IDs against Redpanda's Schema Registry. Use a new consumer group so this check doesn't touch `orders-app`:
+. Restart both applications against Redpanda Cloud. Only the connection settings change; topic names, schema IDs, and the consumer group stay the same:
 +
 [,bash]
 ----
-docker exec \
-  -e BOOTSTRAP_SERVERS=redpanda-shadow:9092 \
-  -e SR_URL=http://redpanda-shadow:8081 \
-  -e GROUP_ID=migration-check \
-  python-client python3 /scripts/consume_topic_data.py
+APP_TARGET=cloud docker compose --profile apps up -d
 ----
-+
-You should see the same six records you produced to Kafka, at the same partitions and offsets. The schema IDs embedded in them were assigned by Karapace, and they decode correctly against Redpanda's registry because Shadowing preserved those IDs.
-// (step {"action":"runShell", "command": "docker exec -e BOOTSTRAP_SERVERS=redpanda-shadow:9092 -e SR_URL=http://redpanda-shadow:8081 -e GROUP_ID=migration-check python-client python3 /scripts/consume_topic_data.py", "output": "/consumed 6 record/"})
 
-=== Consumer group offsets
-
-. Compare the `orders-app` group's committed offsets on both clusters:
+. Watch the consumer pick up where it left off:
 +
 [,bash]
 ----
-./scripts/compare-consumer-groups.sh orders-app
+docker compose logs -f orders-app
 ----
 +
-The committed offset for each partition should be the same on both sides. Because Shadowing preserves offsets, no offset translation is needed.
-// (step {"action":"runShell", "command": "./scripts/compare-consumer-groups.sh orders-app", "workingDirectory": "../docker-compose/apache-kafka-shadowing-migration", "output": "/orders/"})
+On startup, `orders-app` logs the committed offset it resumes from on each partition. These are the offsets it committed on Apache Kafka, replicated by the shadow link. The first records it consumes are `cloud-1`, `cloud-2`, and so on: it neither re-reads the `source-` records it already processed nor skips any.
 
-=== ACLs
+. In the Cloud UI, open *Topics* > *orders* > *Messages*. The newest records are the `cloud-` records, written with the same schema IDs that Karapace assigned.
 
-. Compare the ACLs on both clusters:
-+
-[,bash]
-----
-./scripts/compare-acls.sh
-----
-+
-Redpanda should list the same entries as Kafka: the same principals, operations, resource pattern types (`LITERAL` and `PREFIXED`), and permission types (`ALLOW` and `DENY`).
-// (step {"action":"runShell", "command": "./scripts/compare-acls.sh", "workingDirectory": "../docker-compose/apache-kafka-shadowing-migration", "output": "/orders-app/"})
+After failover, the topics are writable, but the Schema Registry is still write-protected. The applications only read schemas, so this doesn't affect the cutover. Before you register new schemas on Redpanda Cloud, stop schema replication by editing the shadow link to pause its Schema Registry sync, or by deleting the link once the migration is complete.
 
-=== Ongoing replication
-
-A real migration doesn't freeze the source cluster. Applications keep producing and consuming on Kafka until cutover, and the shadow link keeps up.
-
-. Produce a second batch of records to Kafka:
-+
-[,bash]
-----
-docker exec -e BATCH=2 python-client python3 /scripts/produce_topic_data.py
-----
-// (step {"action":"runShell", "command": "docker exec -e BATCH=2 python-client python3 /scripts/produce_topic_data.py", "output": "/delivered to shipping/"})
-
-. Consume them on Kafka as `orders-app`. Because the group has committed offsets, it reads only the six new records:
-+
-[,bash]
-----
-docker exec python-client python3 /scripts/consume_topic_data.py
-----
-// (step {"action":"runShell", "command": "docker exec python-client python3 /scripts/consume_topic_data.py", "output": "/consumed 6 record/"})
-// (step {"action":"wait", "duration": 20000})
-
-. After a sync cycle, rerun `./scripts/compare-consumer-groups.sh orders-app`. The new offsets now appear on Redpanda as well.
-
-== Cut over to Redpanda
-
-To cut over, stop writes to the source, let replication catch up, make the destination writable, and then point applications at Redpanda.
-
-. Stop producers on the source cluster. In this lab, nothing is producing between steps, so there's nothing to stop.
-
-. Confirm that replication has caught up:
-+
-[,bash]
-----
-docker exec redpanda-shadow rpk shadow status kafka-migration -X admin.hosts=redpanda-shadow:9644
-----
-+
-Each shadow topic on Redpanda should have caught up to the source: no remaining lag, and the same high watermark offsets as on Kafka.
-
-. Pause schema replication so that Redpanda's Schema Registry accepts writes. `rpk shadow update` opens the link's current configuration in an editor, so the `docker exec` needs a TTY (`-it`):
-+
-[,bash]
-----
-docker exec -it redpanda-shadow rpk shadow update kafka-migration -X admin.hosts=redpanda-shadow:9644
-----
-+
-In the editor (nano, by default in this image), find `schema_registry_sync_options`, set `paused: true`, then save and exit (`Ctrl+O`, `Enter`, `Ctrl+X`).
-
-. Fail over every shadow topic in the link:
-+
-[,bash]
-----
-docker exec redpanda-shadow rpk shadow failover kafka-migration --all --no-confirm -X admin.hosts=redpanda-shadow:9644
-----
-+
-Failover converts each read-only shadow topic into a regular, writable topic and stops replication for it. *Failover can't be reversed.* In production, make sure clients have stopped writing to the source before you run it, to avoid a split brain.
-// (step {"action":"runShell", "command": "docker exec redpanda-shadow rpk shadow failover kafka-migration --all --no-confirm -X admin.hosts=redpanda-shadow:9644"})
-// (step {"action":"wait", "duration": 10000})
-
-. Confirm that every topic reached `FAILED_OVER`:
-+
-[,bash]
-----
-docker exec redpanda-shadow rpk shadow status kafka-migration -X admin.hosts=redpanda-shadow:9644
-----
-// (step {"action":"runShell", "command": "docker exec redpanda-shadow rpk shadow status kafka-migration -X admin.hosts=redpanda-shadow:9644", "output": "/FAILED_OVER/"})
-
-. Point the producer at Redpanda and write a third batch of records. Only the bootstrap server and Schema Registry URL change: Redpanda already has the same topics and schema IDs.
-+
-[,bash]
-----
-docker exec \
-  -e BOOTSTRAP_SERVERS=redpanda-shadow:9092 \
-  -e SR_URL=http://redpanda-shadow:8081 \
-  -e BATCH=3 \
-  python-client python3 /scripts/produce_topic_data.py
-----
-// (step {"action":"runShell", "command": "docker exec -e BOOTSTRAP_SERVERS=redpanda-shadow:9092 -e SR_URL=http://redpanda-shadow:8081 -e BATCH=3 python-client python3 /scripts/produce_topic_data.py", "output": "/delivered to shipping/"})
-
-. Point the `orders-app` consumer at Redpanda:
-+
-[,bash]
-----
-docker exec \
-  -e BOOTSTRAP_SERVERS=redpanda-shadow:9092 \
-  -e SR_URL=http://redpanda-shadow:8081 \
-  python-client python3 /scripts/consume_topic_data.py
-----
-+
-The consumer reads only the six batch 3 records (`ord-3001` and so on). Its committed offsets were replicated from Kafka, so on its first run against Redpanda it resumes exactly where it stopped on Kafka. It doesn't re-read batches 1 and 2, and it doesn't skip anything.
-// (step {"action":"runShell", "command": "docker exec -e BOOTSTRAP_SERVERS=redpanda-shadow:9092 -e SR_URL=http://redpanda-shadow:8081 python-client python3 /scripts/consume_topic_data.py", "output": "/consumed 6 record/"})
-
-. If you paused schema replication earlier, confirm that Redpanda's Schema Registry now accepts new schemas:
-+
-[,bash]
-----
-curl -s -X POST http://localhost:28081/subjects/post-cutover-value/versions \
-  -H "Content-Type: application/vnd.schemaregistry.v1+json" \
-  -d '{"schema": "{\"type\":\"string\"}"}'
-----
-+
-A response with a new `id` means the registry is writable. Karapace assigned IDs 1 through 7, so the new ID continues after them and can't collide with an imported one.
-
-After cutover is complete and permanent, you can delete the link with `rpk shadow delete kafka-migration` and decommission the source cluster.
+When the migration is complete and permanent, delete the `kafka-migration` shadow link in the Cloud UI and decommission the source cluster.
 
 == Clean up
 
-Stop and remove the lab environment:
+. In the Cloud UI, delete the `kafka-migration` shadow link (if you haven't already), the `orders`, `customers`, and `shipping` topics, the lab's schemas, the `migration-app` user, and the `KAFKA_SOURCE_PASSWORD` and `KARAPACE_PASSWORD` secrets.
 
+. Stop and remove the local environment, including the applications:
++
 [,bash]
 ----
-docker compose down -v
+docker compose --profile apps down -v
 ----
-// (step {"action":"runShell", "command": "docker compose down -v", "workingDirectory": "../docker-compose/apache-kafka-shadowing-migration"})
 
-// (test end)
-
-To regenerate the certificates on the next run, also delete the `certs` directory.
+. To start from a fresh demo CA next time, delete the generated files:
++
+[,bash]
+----
+rm -rf certs config/shadow-link.yaml config/link-details.txt
+----
 
 == Troubleshooting
 
+The shadow link can't connect to the source::
+Check that both tunnels are connected: `docker compose logs bore-kafka bore-registry`. Then make sure the link's bootstrap address and Schema Registry URL match `config/link-details.txt`. A TLS error usually means the link has an old CA; the CA is reused across restarts unless you delete the `certs` directory.
+
+A bore tunnel keeps restarting::
+bore exits when the port it asked for is already taken on `bore.pub`, or when `bore.pub` is unreachable, and Docker restarts it. If the logs say the port isn't available, run `./scripts/pick-tunnel-ports.sh` again, then `docker compose up -d --force-recreate`, and update the shadow link with the new addresses from `config/link-details.txt`. If `bore.pub` itself is down, wait and retry, or run your own bore server and point the `bore-*` services at it.
+
 Schema replication fails or stays at zero::
-Redpanda documents API mode against Confluent Schema Registry. Karapace implements the same REST API, but not necessarily every endpoint and response field. Check the Schema Registry section of `rpk shadow status kafka-migration` and the `redpanda-shadow` logs (`docker logs redpanda-shadow`) for the request that failed. If Karapace doesn't implement the endpoint involved, list subjects explicitly in `source_filter.subjects`, or try a newer `KARAPACE_VERSION`.
+Redpanda documents Schema Registry API mode against Confluent Schema Registry. Karapace implements the same REST API, but not necessarily every endpoint and response field. Check the Schema Registry status on the shadow link page for the failing request. If Karapace doesn't implement it, list subjects explicitly instead of replicating the whole context, or try a newer `KARAPACE_VERSION`. To see the requests the link sends, run `docker compose logs -f karapace registry-proxy`.
 
-Karapace doesn't start::
-Check `docker logs karapace`. Karapace reads its configuration from `KARAPACE_`-prefixed environment variables, and key names can change between major versions. `scripts/run-karapace.sh` detects the module name that starts the registry, but if you override `KARAPACE_VERSION`, compare the environment variables in `docker-compose.yml` with that version's documentation.
+Topics don't reach the active state::
+The link authenticates as the SCRAM user in `secrets/lab-credentials.env`. If you changed that username, also update `KAFKA_SUPER_USERS` in `docker-compose.yml`. Otherwise, the ACLs you created in Console block the link from reading the topics.
 
-Topics don't reach `ACTIVE`::
-The link authenticates as the SCRAM user in `secrets/scram-credentials.env`. If you changed that username, also update `KAFKA_SUPER_USERS` in `docker-compose.yml`. Otherwise, the ACLs that `create-acls.sh` adds block the link from reading the topics.
+`orders-producer` keeps waiting::
+It waits until all three topics exist and the `orders-value`, `customers-value`, and `shipping-value` subjects are registered. Check `docker compose logs orders-producer` for what's missing.
 
 == What you explored
 
 In this lab, you:
 
-* Ran a secured Apache Kafka cluster (KRaft, TLS, SASL/SCRAM-SHA-256) with a Karapace Schema Registry as the migration source
-* Created one shadow link that replicated topic data, consumer group offsets, ACLs, and schemas
-* Verified that schema IDs, versions, references, and compatibility settings matched across registries, including Avro, JSON Schema, and Protobuf subjects
-* Decoded replicated records on Redpanda using replicated schemas, at the same partitions and offsets
-* Watched the link keep up with new records and new committed offsets while the source stayed live
-* Failed over to Redpanda and repointed a producer and a consumer group, which resumed from its replicated offsets
+* Managed an Apache Kafka cluster and its Karapace Schema Registry from Redpanda Console: topics, Avro, JSON Schema, and Protobuf schemas with references and compatibility settings, ACLs, messages, and consumer groups
+* Created one shadow link in Redpanda Cloud that replicated topic data, consumer group offsets, ACLs, and schemas from a TLS and SCRAM-secured source
+* Verified in the Cloud UI that records decode with replicated schema IDs, at the same partitions and offsets, while the source kept serving live traffic
+* Failed over and moved a producer and a consumer group to Redpanda Cloud, with the consumer resuming from its replicated offsets
 
 [cols="1,2,2"]
 |===
-| What moves | Shadow link section | Why it matters at cutover
+| What moves | Shadow link setting | Why it matters at cutover
 
 | Topic data
-| `topic_metadata_sync_options`
+| Topics
 | Same partitions and offsets, so nothing needs re-producing or translating
 
 | Consumer group offsets
-| `consumer_offset_sync_options`
+| Consumer groups
 | Consumers resume without re-reading or skipping records
 
 | ACLs
-| `security_sync_options`
+| ACLs
 | Applications keep the same permissions on the new cluster
 
 | Schemas
-| `schema_registry_sync_options.shadow_schema_registry_api`
+| Schema Registry (API mode)
 | Schema IDs embedded in existing records keep resolving
 |===
 
 == Suggested reading
 
-* https://docs.redpanda.com/current/manage/disaster-recovery/shadowing/overview/[Shadowing Overview^]
-* https://docs.redpanda.com/current/manage/disaster-recovery/shadowing/setup/[Configure Shadowing^]
-* https://docs.redpanda.com/current/manage/disaster-recovery/shadowing/failover/[Shadowing Failover^]
+* https://docs.redpanda.com/redpanda-cloud/manage/disaster-recovery/shadowing/[Shadowing in Redpanda Cloud^]
+* https://docs.redpanda.com/redpanda-cloud/manage/disaster-recovery/shadowing/setup/[Configure Shadowing^]
+* https://docs.redpanda.com/redpanda-cloud/manage/disaster-recovery/shadowing/failover/[Shadowing Failover^]
 * https://docs.redpanda.com/current/manage/disaster-recovery/shadowing/migrate-schemas-confluent/[Migrate Schemas from Confluent Schema Registry^]
+* https://docs.redpanda.com/current/console/[Redpanda Console^]
 * https://github.com/Aiven-Open/karapace[Karapace^]

@@ -12,7 +12,6 @@ jobs:
       data-transforms: ${{ steps.filter.outputs.data-transforms }}
       envoy-shadowing: ${{ steps.filter.outputs.envoy-shadowing }}
       redpanda-migrator: ${{ steps.filter.outputs.redpanda-migrator }}
-      apache-kafka-migration: ${{ steps.filter.outputs.apache-kafka-migration }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -28,8 +27,6 @@ jobs:
               - 'docker-compose/envoy-shadowing/**'
             redpanda-migrator:
               - 'docker-compose/redpanda-migrator-demo/**'
-            apache-kafka-migration:
-              - 'docker-compose/apache-kafka-shadowing-migration/**'
   run-tests:
     needs: setup
     strategy:
@@ -75,10 +72,6 @@ jobs:
       - name: Test redpanda migrator
         if: needs.setup.outputs.redpanda-migrator == 'true'
         run: npm run test-migrator
-
-      - name: Test Apache Kafka migration
-        if: needs.setup.outputs.apache-kafka-migration == 'true'
-        run: npm run test-apache-kafka-migration
 
       - name: Upload debug artifacts
         if: failure()

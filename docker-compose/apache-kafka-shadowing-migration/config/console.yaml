@@ -1,0 +1,15 @@
+# Redpanda Console configuration for the SOURCE cluster (Apache Kafka +
+# Karapace). The SASL username and password are supplied by
+# scripts/run-console.sh as KAFKA_SASL_USERNAME / KAFKA_SASL_PASSWORD, so
+# they stay in secrets/lab-credentials.env only.
+kafka:
+  brokers: ["kafka-source:29092"]
+  sasl:
+    enabled: true
+    mechanism: SCRAM-SHA-256
+  tls:
+    enabled: true
+    caFilepath: /certs/ca.crt
+schemaRegistry:
+  enabled: true
+  urls: ["http://karapace:8081"]

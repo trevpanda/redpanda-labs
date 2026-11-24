@@ -9,4 +9,4 @@
 - link:./console-plain-login/README.adoc[Redpanda Console with Plain Login Authentication]
 - link:./cdc/README.adoc[Change data capture (CDC) with Debezium]
 - link:./redpanda-migrator-demo/README.md[Data migration from Kafka to Redpanda]
-- link:./apache-kafka-shadowing-migration/README.adoc[Migrate from Apache Kafka to Redpanda with Shadowing]
+- link:./apache-kafka-shadowing-migration/README.adoc[Migrate from Apache Kafka to Redpanda Cloud with Shadowing]

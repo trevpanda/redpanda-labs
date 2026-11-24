@@ -1,5 +1,5 @@
 #!/bin/bash
-# Provision the SCRAM-SHA-256 user that karapace, python-client, and the
+# Provision the SCRAM-SHA-256 user that karapace, console, the sample apps, and the
 # shadow link authenticate as on kafka-source.
 #
 # Runs as the one-shot `kafka-init` service with
@@ -9,8 +9,8 @@
 # no restart.
 set -euo pipefail
 
-: "${SCRAM_USERNAME:?SCRAM_USERNAME not set -- check secrets/scram-credentials.env}"
-: "${SCRAM_PASSWORD:?SCRAM_PASSWORD not set -- check secrets/scram-credentials.env}"
+: "${SCRAM_USERNAME:?SCRAM_USERNAME not set -- check secrets/lab-credentials.env}"
+: "${SCRAM_PASSWORD:?SCRAM_PASSWORD not set -- check secrets/lab-credentials.env}"
 
 BOOTSTRAP="127.0.0.1:9095"
 KAFKA_BIN=/opt/kafka/bin
