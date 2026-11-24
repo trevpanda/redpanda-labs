@@ -1,7 +1,12 @@
 syntax = "proto3";
 package com.redpanda.demo;
 
+// The import resolves through a schema reference: name
+// "inventory-location.proto", subject inventory-location, version 1.
+import "inventory-location.proto";
+
 message InventoryEvent {
   string sku = 1;
   int32 quantity = 2;
+  Location location = 3;
 }

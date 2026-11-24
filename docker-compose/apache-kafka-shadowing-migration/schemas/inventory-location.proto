@@ -1,0 +1,9 @@
+syntax = "proto3";
+package com.redpanda.demo;
+
+// Registered as its own subject (inventory-location) and imported by
+// inventory-events-value.proto through a schema reference.
+message Location {
+  string warehouse = 1;
+  string aisle = 2;
+}

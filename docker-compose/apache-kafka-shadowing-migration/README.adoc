@@ -1,12 +1,12 @@
 = Migrate from Apache Kafka to Redpanda Cloud with Shadowing
 :env-docker: true
 :page-categories: Migration, Disaster Recovery, Integration
-:description: Use Redpanda Console to manage an open source Apache Kafka cluster and its Karapace Schema Registry, then migrate topics, consumer group offsets, ACLs, and schemas to Redpanda Cloud with one shadow link and cut a live application over.
+:description: Use Redpanda Console to explore an open source Apache Kafka cluster and its Karapace Schema Registry, then migrate topics, consumer group offsets, ACLs, and schemas to Redpanda Cloud with one shadow link and cut a live application over.
 :page-layout: lab
 :page-topic-type: lab
 :personas: platform_operator, streaming_developer
 // Learning objectives
-:learning-objective-1: Manage an Apache Kafka cluster and its Karapace Schema Registry with Redpanda Console
+:learning-objective-1: Explore an Apache Kafka cluster and its Karapace Schema Registry with Redpanda Console
 :learning-objective-2: Configure a shadow link on Redpanda Cloud to replicate data from an Apache Kafka cluster
 :learning-objective-3: Replicate topic data with offsets preserved, plus consumer group offsets, ACLs, and schemas
 :learning-objective-4: Verify the migration in Redpanda Cloud while the source keeps serving live traffic
@@ -19,7 +19,7 @@ This lab needs a Redpanda Cloud BYOC or Dedicated cluster running Redpanda v26.2
 
 This lab migrates a running, open source https://kafka.apache.org/[Apache Kafka^] deployment to Redpanda Cloud using https://docs.redpanda.com/redpanda-cloud/manage/disaster-recovery/shadowing/[Shadowing^]. You won't need MirrorMaker 2, Kafka Connect, or any other migration tooling, and you'll do the work in two UIs:
 
-* *Redpanda Console*, running next to the source, to manage Apache Kafka and its Schema Registry: topics, schemas, ACLs, messages, and consumer groups. Console works with any Kafka API-compatible cluster, not only Redpanda.
+* *Redpanda Console*, running next to the source, to explore Apache Kafka and its Schema Registry: topics, schemas, ACLs, messages, and consumer groups. Console works with any Kafka API-compatible cluster, not only Redpanda.
 * *The Redpanda Cloud UI*, to create the shadow link, watch it replicate, and fail over.
 
 A single shadow link replicates everything an application needs to move:
@@ -45,7 +45,7 @@ In this lab, you will:
 ....
 flowchart LR
     subgraph local["Your machine (Docker)"]
-        console["<b>Redpanda Console</b><br/>manages the source"]
+        console["<b>Redpanda Console</b><br/>explores the source"]
         apps["<b>orders-producer</b><br/><b>orders-app</b>"]
         kafka["<b>kafka-source</b><br/>Apache Kafka (KRaft)"]
         karapace["<b>karapace</b><br/>Schema Registry"]
@@ -127,56 +127,49 @@ The script creates `.env` and saves a random Kafka port and Schema Registry port
 docker compose up -d --wait
 ----
 +
-On startup, Kafka advertises its `bore.pub` address, using a broker certificate issued for `bore.pub`, and the two bore tunnels connect. `link-details-init` writes `config/link-details.txt`, a sheet of everything the Redpanda Cloud wizard asks for. You'll use it later.
+On startup, Kafka advertises its `bore.pub` address, using a broker certificate issued for `bore.pub`, and the two bore tunnels connect. Two one-shot services then seed the source with the state a real migration has to carry: `kafka-init` creates the topics and ACLs, and `schema-init` registers the schemas in Karapace. Finally, `link-details-init` writes `config/link-details.txt`, a sheet of everything the Redpanda Cloud wizard asks for. You'll use it later.
 
 . Open Redpanda Console for the source cluster at http://localhost:8080[^].
 +
-The *Overview* page shows `kafka-source`, a single Apache Kafka broker. *Schema Registry* is empty.
+The *Overview* page shows `kafka-source`, a single Apache Kafka broker.
 
-== Set up the source cluster in Redpanda Console
+== Explore the source cluster in Redpanda Console
 
-Give the Kafka cluster the kind of state a real migration has to carry: topics, schemas, ACLs, and a consumer group with committed offsets.
+Startup gave the Kafka cluster topics, schemas, and ACLs. Look through each in Console, so you know what to expect on Redpanda Cloud after the migration.
 
-=== Create topics
+=== Topics
 
-. In Console, go to *Topics* and click *Create topic*.
-. Create three topics, each with *3* partitions and replication factor *1*:
-+
+Go to *Topics*. There are three application topics, each with 3 partitions:
+
 * `orders`
 * `customers`
 * `shipping`
 
 The shadow link will create matching topics on Redpanda Cloud with the same partition counts.
 
-=== Register schemas
+=== Schemas
 
-The schema files are in the `schemas/` directory. For each subject below, go to *Schema Registry*, click *Create new schema*, and fill in the form. Console registers each one in Karapace.
+Go to *Schema Registry*. There are six subjects:
 
-[cols="2,1,2,2"]
+[cols="2,1,3"]
 |===
-| Subject | Format | Schema | Notes
+| Subject | Format | What to look for
 
-| `orders-value` | Avro | `schemas/orders-value.v1.avsc` |
-| `customers-value` | Avro | `schemas/customers-value.avsc` |
-| `address-value` | Avro | `schemas/address-value.avsc` | Referenced by `shipping-value`
-| `shipping-value` | Avro | `schemas/shipping-value.avsc` | Add a reference: name `com.redpanda.demo.Address`, subject `address-value`, version `1`
-| `warehouse-events-value` | JSON Schema | `schemas/warehouse-events-value.json` |
-| `inventory-events-value` | Protobuf | `schemas/inventory-events-value.proto` |
+| `orders-value` | Avro | Two versions, and `BACKWARD` compatibility. Version 2 adds a `currency` field with a default.
+| `customers-value` | Avro |
+| `shipping-value` | Avro | `FULL_TRANSITIVE` compatibility.
+| `warehouse-events-value` | JSON Schema |
+| `inventory-location` | Protobuf | Referenced by `inventory-events-value`.
+| `inventory-events-value` | Protobuf | A schema reference to `inventory-location` version 1, which it imports as `inventory-location.proto`.
 |===
-
-Use the topic name strategy where Console offers one: `orders-value` is the value schema for the `orders` topic, and so on. The last two subjects have no topics in this lab. They're there to check that JSON Schema and Protobuf replicate too.
-
-Then evolve two subjects:
-
-. Open `orders-value`, edit its compatibility, and set it to *BACKWARD*.
-. Add a new version to `orders-value` using `schemas/orders-value.v2.avsc`. The new version adds a `currency` field with a default, so it's backward compatible.
-. Open `shipping-value` and set its compatibility to *FULL_TRANSITIVE*.
 
 Note the *schema ID* of each version. Karapace assigns the IDs, and every record produced with a schema carries its ID. After the migration, Redpanda Cloud must return the same schema for each ID.
 
-=== Create ACLs
+The JSON Schema and Protobuf subjects have no topics in this lab. They're there to check that those formats, and schema references, replicate too. The reference is Protobuf because Karapace doesn't support references on Avro schemas.
 
-Go to *Security* > *ACLs* and create the following ACLs. The principals don't need to exist as users for their ACLs to be created.
+=== ACLs
+
+Go to *Security* > *ACLs*. There are five ACLs for three application principals:
 
 [cols="2,2,2,1"]
 |===
@@ -261,11 +254,11 @@ Keep the source Console (http://localhost:8080[^]) open next to the Redpanda Clo
 +
 Decoding works because the schema ID embedded in each record was assigned by Karapace, and Shadowing imported every schema under its original ID.
 
-. *Schemas.* Open *Schema Registry*. All six subjects are there. For each version, the schema ID matches what you noted in the source Console. `shipping-value` references `address-value`, and the subject compatibility settings (`BACKWARD` and `FULL_TRANSITIVE`) carried over.
+. *Schemas.* Open *Schema Registry*. All six subjects are there. For each version, the schema ID matches what you noted in the source Console. `inventory-events-value` references `inventory-location`, and the subject compatibility settings (`BACKWARD` and `FULL_TRANSITIVE`) carried over.
 
 . *Consumer group offsets.* Open *Consumer Groups* > *orders-app*. The committed offsets track the source group's, a sync interval behind.
 
-. *ACLs.* Open *Security* > *ACLs*. The five ACLs you created in Console are there, with the same principals, resources, pattern types, and permissions.
+. *ACLs.* Open *Security* > *ACLs*. The five ACLs from the source are there, with the same principals, resources, pattern types, and permissions.
 
 . *Read-only protection.* Try to produce a record to `orders` in the Cloud UI. The shadow cluster rejects it. Shadow topics, and the Schema Registry the link writes to, stay read-only until you fail over, so the source and destination can't diverge.
 
@@ -358,16 +351,16 @@ Schema replication fails or stays at zero::
 Redpanda documents Schema Registry API mode against Confluent Schema Registry. Karapace implements the same REST API, but not necessarily every endpoint and response field. Check the Schema Registry status on the shadow link page for the failing request. If Karapace doesn't implement it, list subjects explicitly instead of replicating the whole context, or try a newer `KARAPACE_VERSION`. To see the requests the link sends, run `docker compose logs -f karapace registry-proxy`.
 
 Topics don't reach the active state::
-The link authenticates as the SCRAM user in `secrets/lab-credentials.env`. If you changed that username, also update `KAFKA_SUPER_USERS` in `docker-compose.yml`. Otherwise, the ACLs you created in Console block the link from reading the topics.
+The link authenticates as the SCRAM user in `secrets/lab-credentials.env`. If you changed that username, also update `KAFKA_SUPER_USERS` in `docker-compose.yml`. Otherwise, the lab's ACLs block the link from reading the topics.
 
 `orders-producer` keeps waiting::
-It waits until all three topics exist and the `orders-value`, `customers-value`, and `shipping-value` subjects are registered. Check `docker compose logs orders-producer` for what's missing.
+It waits until all three topics exist and the `orders-value`, `customers-value`, and `shipping-value` subjects are registered. Startup creates both, so check `docker compose logs kafka-init schema-init` for an error, and `docker compose logs orders-producer` for what it's waiting on.
 
 == What you explored
 
 In this lab, you:
 
-* Managed an Apache Kafka cluster and its Karapace Schema Registry from Redpanda Console: topics, Avro, JSON Schema, and Protobuf schemas with references and compatibility settings, ACLs, messages, and consumer groups
+* Explored an Apache Kafka cluster and its Karapace Schema Registry in Redpanda Console: topics, Avro, JSON Schema, and Protobuf schemas with references and compatibility settings, ACLs, messages, and consumer groups
 * Created one shadow link in Redpanda Cloud that replicated topic data, consumer group offsets, ACLs, and schemas from a TLS and SCRAM-secured source
 * Verified in the Cloud UI that records decode with replicated schema IDs, at the same partitions and offsets, while the source kept serving live traffic
 * Failed over and moved a producer and a consumer group to Redpanda Cloud, with the consumer resuming from its replicated offsets

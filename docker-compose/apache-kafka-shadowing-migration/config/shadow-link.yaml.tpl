@@ -53,7 +53,7 @@ consumer_offset_sync_options:
       filter_type: INCLUDE
       name: orders-app
 
-# ACLs for the application principals you create in Console. Filtering by
+# ACLs for the application principals that kafka-init creates. Filtering by
 # principal (rather than replicating everything) leaves you free to add
 # ACLs for your own Cloud users on the shadow cluster.
 security_sync_options:

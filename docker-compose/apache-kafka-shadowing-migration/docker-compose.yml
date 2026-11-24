@@ -3,7 +3,9 @@
 #
 # Runs the SOURCE side of the migration locally:
 #
-#   kafka-source    Apache Kafka (KRaft), TLS + SASL/SCRAM-SHA-256
+#   kafka-source    Apache Kafka (KRaft), TLS + SASL/SCRAM-SHA-256. kafka-init
+#                   seeds it with topics and ACLs; schema-init registers the
+#                   lab's schemas in Karapace.
 #   karapace        Schema Registry (Confluent-compatible REST API)
 #   registry-proxy  Envoy, adding HTTP basic auth in front of Karapace for its
 #                   public address
@@ -124,14 +126,14 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_LOG_DIRS: "/tmp/kraft-combined-logs"
-      # You create topics in Redpanda Console.
+      # kafka-init creates the topics (scripts/setup-kafka.sh).
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
       # ACLs: StandardAuthorizer in default-allow mode. Super users:
       #   ANONYMOUS   - the plaintext BROKER/CONTROLLER listeners
       #   shadow-link - the SCRAM user that karapace, console, the apps, and
       #                 the shadow link authenticate as. Without this, the
-      #                 topic ACLs you create in Console would cut the shadow
+      #                 topic ACLs that kafka-init creates would cut the shadow
       #                 link off from those topics. Keep in sync with
       #                 SCRAM_USERNAME in secrets/lab-credentials.env.
       KAFKA_AUTHORIZER_CLASS_NAME: "org.apache.kafka.metadata.authorizer.StandardAuthorizer"
@@ -148,7 +150,8 @@ services:
       retries: 12
       start_period: 30s
 
-  # One-shot: provisions the SCRAM-SHA-256 user on kafka-source.
+  # One-shot: seeds kafka-source with the SCRAM user, the orders/customers/
+  # shipping topics, and the application ACLs (scripts/setup-kafka.sh).
   kafka-init:
     image: apache/kafka:${APACHE_KAFKA_VERSION:-4.1.0}
     container_name: kafka-init
@@ -158,7 +161,7 @@ services:
     network_mode: "service:kafka-source"
     env_file:
       - ./secrets/lab-credentials.env
-    entrypoint: ["/bin/bash", "/scripts/provision-scram-user.sh"]
+    entrypoint: ["/bin/bash", "/scripts/setup-kafka.sh"]
     volumes:
       - ./scripts:/scripts:ro
 
@@ -209,6 +212,25 @@ services:
       timeout: 5s
       retries: 12
       start_period: 20s
+
+  # ============================================
+  # One-shot: registers the lab's schemas in Karapace
+  # (scripts/create-schemas.sh, from ./schemas). Safe to rerun.
+  # ============================================
+  schema-init:
+    image: alpine:3.20
+    container_name: schema-init
+    depends_on:
+      karapace:
+        condition: service_healthy
+    environment:
+      SR_URL: http://karapace:8081
+    entrypoint: ["/bin/sh", "/scripts/init-schemas.sh"]
+    networks:
+      - kafka-migration-network
+    volumes:
+      - ./schemas:/schemas:ro
+      - ./scripts:/scripts:ro
 
   # ============================================
   # Envoy, adding HTTP basic auth in front of Karapace; published through

@@ -5,8 +5,8 @@ application would during a migration.
 
   orders     one record per second            (orders-value)
   customers  every 5th tick                   (customers-value)
-  shipping   every 10th tick                  (shipping-value, which
-                                               references address-value)
+  shipping   every 10th tick                  (shipping-value, with a
+                                               nested Address record)
 
 Records are framed in the Confluent wire format (0x00 magic byte, 4-byte
 schema ID, Avro body), with the schema ID looked up from the target
@@ -17,8 +17,8 @@ preserved them.
 Order IDs are prefixed with the target ("source-17", "cloud-1"), so you can
 tell in the consumer's output which cluster each record was written to.
 
-Waits until the topics and subjects exist, since you create them in
-Redpanda Console.
+Waits until the topics and subjects exist (kafka-init and schema-init
+create them at startup), so it also works if started early.
 """
 import io
 import struct
