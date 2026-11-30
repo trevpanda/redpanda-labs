@@ -99,6 +99,42 @@ While the lab runs, the source Kafka broker and Schema Registry are reachable fr
 `bore.pub` is a free, community-run server with no uptime guarantee. For anything beyond a demo, give the source a network path that Redpanda Cloud can reach directly, or run your own bore server.
 ====
 
+== Optional: run your own bore server
+
+The lab tunnels through `bore.pub` by default. If `bore.pub` is down, or you want a tunnel server that nobody else shares, run your own on a small EC2 instance. The rest of the lab is the same.
+
+. In the EC2 console, launch an instance:
++
+* *AMI*: Amazon Linux 2023 (x86_64 or arm64)
+* *Instance type*: `t4g.nano` or `t3.micro` is plenty
+* *Network*: a public subnet, with *Auto-assign public IP* enabled
+* *Security group*: two inbound rules:
+** TCP *7835* from *My IP*. This is bore's control port. Anyone who can reach it can open tunnels on your server, so don't open it wider.
+** TCP *20000-20099* from wherever Redpanda Cloud connects from. That's your BYOC cluster's NAT gateway IP addresses, shown in the VPC console of the account Redpanda Cloud runs in. For a short demo, `0.0.0.0/0` also works: Kafka still requires TLS and SCRAM, and the Schema Registry requires basic auth.
+* *Advanced details* > *User data*: paste the contents of `ec2/bore-server-user-data.sh`. It installs Docker and runs `bore server` for tunnel ports 20000-20099, restarting automatically.
+
+. When the instance is running, copy its *Public IPv4 address*, then check that the bore server answers. It can take a minute or two after launch:
++
+[,bash]
+----
+nc -z -G 5 <public-ip> 7835 && echo "bore server is up"
+----
++
+On Linux, use `-w 5` instead of `-G 5`.
+
+. In the lab's `.env`, point the lab at your server and its port range:
++
+[,bash]
+----
+BORE_SERVER=<public-ip>
+BORE_PORT_MIN=20000
+BORE_PORT_MAX=20099
+----
++
+`./scripts/pick-tunnel-ports.sh` then picks ports from that range on your server, and on startup the broker certificate is reissued to include your server's address. The CA stays the same.
+
+If you stop and start the instance, its public IP changes. Update `BORE_SERVER`, run `docker compose up -d --force-recreate`, and update the shadow link with the new addresses from `config/link-details.txt`. To keep the same address, attach an Elastic IP. Terminate the instance when you're done with the lab.
+
 == Start the source environment
 
 . Clone this repository:
@@ -116,7 +152,7 @@ cd redpanda-labs/docker-compose/apache-kafka-shadowing-migration
 ./scripts/pick-tunnel-ports.sh
 ----
 +
-The script creates `.env` and saves a random Kafka port and Schema Registry port in it. `bore.pub` is shared, so random ports make a collision with another user unlikely.
+The script creates `.env` and saves a Kafka port and a Schema Registry port in it. `bore.pub` is shared, so the script picks random ports and checks that nobody is using them before it saves them. To recheck the saved ports later, for example before restarting the lab after a break, run `./scripts/pick-tunnel-ports.sh --check`.
 
 . Change the demo passwords in `secrets/lab-credentials.env`.
 
@@ -345,7 +381,7 @@ The shadow link can't connect to the source::
 Check that both tunnels are connected: `docker compose logs bore-kafka bore-registry`. Then make sure the link's bootstrap address and Schema Registry URL match `config/link-details.txt`. A TLS error usually means the link has an old CA; the CA is reused across restarts unless you delete the `certs` directory.
 
 A bore tunnel keeps restarting::
-bore exits when the port it asked for is already taken on `bore.pub`, or when `bore.pub` is unreachable, and Docker restarts it. If the logs say the port isn't available, run `./scripts/pick-tunnel-ports.sh` again, then `docker compose up -d --force-recreate`, and update the shadow link with the new addresses from `config/link-details.txt`. If `bore.pub` itself is down, wait and retry, or run your own bore server and point the `bore-*` services at it.
+bore exits when the port it asked for is already taken on `bore.pub`, or when `bore.pub` is unreachable, and Docker restarts it. If the logs say the port isn't available, someone else took it after you picked it. Run `./scripts/pick-tunnel-ports.sh` again (it only saves ports that are free right now), then `docker compose up -d --force-recreate`, and update the shadow link with the new addresses from `config/link-details.txt`. If `bore.pub` itself is down, wait and retry, or run your own bore server and point the `bore-*` services at it.
 
 Schema replication fails or stays at zero::
 Redpanda documents Schema Registry API mode against Confluent Schema Registry. Karapace implements the same REST API, but not necessarily every endpoint and response field. Check the Schema Registry status on the shadow link page for the failing request. If Karapace doesn't implement it, list subjects explicitly instead of replicating the whole context, or try a newer `KARAPACE_VERSION`. To see the requests the link sends, run `docker compose logs -f karapace registry-proxy`.

@@ -33,6 +33,9 @@
 # the addresses stay the same across restarts.
 #
 # ENVIRONMENT VARIABLES (.env):
+#   BORE_SERVER              - bore server to tunnel through (default: bore.pub).
+#                              Set it to your own server's public IP or DNS
+#                              name; see ec2/bore-server-user-data.sh.
 #   BORE_KAFKA_PORT          - public port on bore.pub for Kafka (required)
 #   BORE_REGISTRY_PORT       - public port on bore.pub for the registry (required)
 #   APP_TARGET               - source (default) or cloud; which cluster the
@@ -62,7 +65,7 @@ services:
   bore-kafka:
     image: ekzhang/bore:${BORE_VERSION:-0.6.0}
     container_name: bore-kafka
-    command: ["local", "9093", "--local-host", "kafka-source", "--to", "bore.pub", "--port", "${BORE_KAFKA_PORT:?Run ./scripts/pick-tunnel-ports.sh first}"]
+    command: ["local", "9093", "--local-host", "kafka-source", "--to", "${BORE_SERVER:-bore.pub}", "--port", "${BORE_KAFKA_PORT:?Run ./scripts/pick-tunnel-ports.sh first}"]
     restart: unless-stopped
     networks:
       - kafka-migration-network
@@ -70,19 +73,21 @@ services:
   bore-registry:
     image: ekzhang/bore:${BORE_VERSION:-0.6.0}
     container_name: bore-registry
-    command: ["local", "8080", "--local-host", "registry-proxy", "--to", "bore.pub", "--port", "${BORE_REGISTRY_PORT:?Run ./scripts/pick-tunnel-ports.sh first}"]
+    command: ["local", "8080", "--local-host", "registry-proxy", "--to", "${BORE_SERVER:-bore.pub}", "--port", "${BORE_REGISTRY_PORT:?Run ./scripts/pick-tunnel-ports.sh first}"]
     restart: unless-stopped
     networks:
       - kafka-migration-network
 
   # ============================================
-  # Demo CA + broker cert (SAN includes bore.pub). Idempotent: generated
+  # Demo CA + broker cert (SAN includes $BORE_SERVER). Idempotent: generated
   # once, so the CA you give Redpanda Cloud stays valid across restarts.
   # ============================================
   cert-init:
     image: alpine:3.20
     container_name: cert-init
     entrypoint: ["/bin/sh", "/scripts/generate-certs.sh"]
+    environment:
+      BORE_SERVER: ${BORE_SERVER:-bore.pub}
     volumes:
       - ./certs:/certs
       - ./scripts:/scripts:ro
@@ -109,7 +114,7 @@ services:
       KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,PUBLIC://0.0.0.0:9093,CONTROLLER://kafka-source:29093,BROKER://127.0.0.1:9095"
       # Redpanda Cloud bootstraps through bore.pub, then connects to whatever
       # the broker advertises, so PUBLIC must advertise the bore address.
-      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka-source:29092,BROKER://127.0.0.1:9095,PUBLIC://bore.pub:${BORE_KAFKA_PORT:?Run ./scripts/pick-tunnel-ports.sh first}"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka-source:29092,BROKER://127.0.0.1:9095,PUBLIC://${BORE_SERVER:-bore.pub}:${BORE_KAFKA_PORT:?Run ./scripts/pick-tunnel-ports.sh first}"
       KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka-source:29093"
       KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
       KAFKA_INTER_BROKER_LISTENER_NAME: "BROKER"
@@ -299,6 +304,7 @@ services:
     env_file:
       - ./secrets/lab-credentials.env
     environment:
+      BORE_SERVER: ${BORE_SERVER:-bore.pub}
       BORE_KAFKA_PORT: ${BORE_KAFKA_PORT:?Run ./scripts/pick-tunnel-ports.sh first}
       BORE_REGISTRY_PORT: ${BORE_REGISTRY_PORT:?Run ./scripts/pick-tunnel-ports.sh first}
     volumes:
